@@ -15,16 +15,6 @@ on:
         description: ID of the workflow that produced the run
         type: number
         required: true
-      head_branch:
-        description: Head branch of the completed workflow run
-        type: string
-        required: false
-        default: ""
-      event:
-        description: Trigger event of the completed workflow run
-        type: string
-        required: false
-        default: ""
       sentinel_job_name:
         description: Name of the sentinel gate job to ignore when failed or cancelled
         type: string
@@ -58,8 +48,6 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           RUN_ATTEMPT: ${{ inputs.run_attempt }}
           WORKFLOW_ID: ${{ inputs.workflow_id }}
-          HEAD_BRANCH: ${{ inputs.head_branch }}
-          RUN_EVENT: ${{ inputs.event }}
           SENTINEL_JOB_NAME: ${{ inputs.sentinel_job_name }}
           BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
         run: |
@@ -93,6 +81,9 @@ jobs:
             exit 0
           fi
 
+          live_head_branch=""
+          live_event=""
+
           verify_live_run() {
             local run_json
             run_json="$(gh api "/repos/${GH_REPO}/actions/runs/${run_id_num}")"
@@ -109,6 +100,8 @@ jobs:
               echo "Skipping rerun: run ${run_id_num} failed live origin, attempt, workflow, status, or conclusion check"
               exit 0
             fi
+            live_head_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
+            live_event="$(jq -r '.event // ""' <<<"$run_json")"
           }
 
           verify_live_run
@@ -179,14 +172,15 @@ jobs:
           fi
 
           check_superseded() {
-            if [[ -z "${HEAD_BRANCH:-}" ]]; then
-              return 0
+            if [[ -z "$live_head_branch" ]]; then
+              echo "Skipping rerun: run ${run_id_num} has no head branch for supersession check"
+              exit 0
             fi
             local runs_json
             runs_json="$(gh api "/repos/${GH_REPO}/actions/workflows/${workflow_id_num}/runs?per_page=20")"
             if jq -e \
-              --arg branch "$HEAD_BRANCH" \
-              --arg event "${RUN_EVENT:-}" \
+              --arg branch "$live_head_branch" \
+              --arg event "$live_event" \
               --argjson run_id "$run_id_num" \
               'any(.workflow_runs[]?;
                 .id > $run_id
