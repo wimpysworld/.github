@@ -1,0 +1,210 @@
+name: Rerun Unacquired Jobs
+
+on:
+  workflow_call:
+    inputs:
+      run_id:
+        description: ID of the completed workflow run to inspect
+        type: number
+        required: true
+      run_attempt:
+        description: Attempt number of the completed workflow run
+        type: number
+        required: true
+      workflow_id:
+        description: ID of the workflow that produced the run
+        type: number
+        required: true
+      head_branch:
+        description: Head branch of the completed workflow run
+        type: string
+        required: false
+        default: ""
+      event:
+        description: Trigger event of the completed workflow run
+        type: string
+        required: false
+        default: ""
+      sentinel_job_name:
+        description: Name of the sentinel gate job to ignore when failed or cancelled
+        type: string
+        required: false
+        default: "Sentinel 👁️"
+      backoff_seconds:
+        description: Seconds to wait before rerunning failed jobs (0 to 600)
+        type: number
+        required: false
+        default: 180
+
+permissions: {}
+
+jobs:
+  rerun-unacquired:
+    name: Rerun Unacquired Jobs
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    concurrency:
+      group: rerun-unacquired-${{ inputs.run_id }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Classify and rerun unacquired jobs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+          WORKFLOW_ID: ${{ inputs.workflow_id }}
+          HEAD_BRANCH: ${{ inputs.head_branch }}
+          RUN_EVENT: ${{ inputs.event }}
+          SENTINEL_JOB_NAME: ${{ inputs.sentinel_job_name }}
+          BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
+        run: |
+          set -euo pipefail
+
+          for pair in \
+            "RUN_ID:${RUN_ID:-}" \
+            "RUN_ATTEMPT:${RUN_ATTEMPT:-}" \
+            "WORKFLOW_ID:${WORKFLOW_ID:-}" \
+            "BACKOFF_SECONDS:${BACKOFF_SECONDS:-}"; do
+            name="${pair%%:*}"
+            val="${pair#*:}"
+            if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+              echo "Invalid ${name}: expected a non-negative integer" >&2
+              exit 1
+            fi
+          done
+
+          run_id_num=$((10#$RUN_ID))
+          run_attempt_num=$((10#$RUN_ATTEMPT))
+          workflow_id_num=$((10#$WORKFLOW_ID))
+          backoff_num=$((10#$BACKOFF_SECONDS))
+
+          if (( backoff_num > 600 )); then
+            echo "Invalid BACKOFF_SECONDS: ${backoff_num} exceeds maximum of 600" >&2
+            exit 1
+          fi
+
+          if (( run_attempt_num >= 3 )); then
+            echo "Skipping rerun: attempt ${run_attempt_num} has reached the retry cap (3)"
+            exit 0
+          fi
+
+          verify_live_run() {
+            local run_json
+            run_json="$(gh api "/repos/${GH_REPO}/actions/runs/${run_id_num}")"
+            if ! jq -e \
+              --arg repo "$GH_REPO" \
+              --argjson attempt "$run_attempt_num" \
+              --argjson wf_id "$workflow_id_num" \
+              '(.head_repository.full_name // "") == $repo
+                and .run_attempt == $attempt
+                and .run_attempt < 3
+                and .workflow_id == $wf_id
+                and .status == "completed"' >/dev/null <<<"$run_json"; then
+              echo "Skipping rerun: run ${run_id_num} failed live origin, attempt, workflow, or status check"
+              exit 0
+            fi
+          }
+
+          verify_live_run
+
+          jobs_json="[]"
+          all_completed=false
+          for poll in 1 2 3 4 5; do
+            jobs_json="$(
+              gh api "/repos/${GH_REPO}/actions/runs/${run_id_num}/attempts/${run_attempt_num}/jobs?per_page=100" \
+                --paginate --slurp \
+                | jq '[.[].jobs[]?]'
+            )"
+            if jq -e 'length > 0 and all(.[]; .status == "completed")' >/dev/null <<<"$jobs_json"; then
+              all_completed=true
+              break
+            fi
+            if (( poll < 5 )); then
+              sleep 10
+            fi
+          done
+
+          if [[ "$all_completed" != "true" ]]; then
+            echo "Skipping rerun: jobs for run ${run_id_num} attempt ${run_attempt_num} did not all complete"
+            exit 0
+          fi
+
+          real_failure_count="$(
+            jq --arg sentinel "${SENTINEL_JOB_NAME:-}" '
+              [
+                .[]
+                | select((.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral") | not)
+                | select(($sentinel != "" and .name == $sentinel and (.conclusion == "failure" or .conclusion == "cancelled")) | not)
+                | select(((.conclusion == "cancelled" or .conclusion == "failure") and ((.steps // []) | length) == 0 and (.runner_name // "") == "") | not)
+              ] | length
+            ' <<<"$jobs_json"
+          )"
+
+          candidate_ids="$(
+            jq -r --arg sentinel "${SENTINEL_JOB_NAME:-}" '
+              .[]
+              | select((.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral") | not)
+              | select(($sentinel != "" and .name == $sentinel and (.conclusion == "failure" or .conclusion == "cancelled")) | not)
+              | select((.conclusion == "cancelled" or .conclusion == "failure") and ((.steps // []) | length) == 0 and (.runner_name // "") == "")
+              | .id
+            ' <<<"$jobs_json"
+          )"
+
+          unacquired_count=0
+          while IFS= read -r job_id; do
+            if [[ -z "$job_id" ]]; then
+              continue
+            fi
+            if [[ ! "$job_id" =~ ^[0-9]+$ ]]; then
+              echo "Unexpected non-numeric job ID: ${job_id}" >&2
+              exit 1
+            fi
+            annotations_json="$(gh api "/repos/${GH_REPO}/check-runs/${job_id}/annotations")"
+            if jq -e 'any(.[]; (.message // "") | startswith("The job was not acquired by Runner of type hosted"))' >/dev/null <<<"$annotations_json"; then
+              unacquired_count=$((unacquired_count + 1))
+            else
+              real_failure_count=$((real_failure_count + 1))
+            fi
+          done <<<"$candidate_ids"
+
+          if (( unacquired_count < 1 || real_failure_count != 0 )); then
+            echo "Skipping rerun for run ${run_id_num}: unacquired=${unacquired_count}, real_failures=${real_failure_count}"
+            exit 0
+          fi
+
+          check_superseded() {
+            if [[ -z "${HEAD_BRANCH:-}" ]]; then
+              return 0
+            fi
+            local runs_json
+            runs_json="$(gh api "/repos/${GH_REPO}/actions/workflows/${workflow_id_num}/runs?per_page=20")"
+            if jq -e \
+              --arg branch "$HEAD_BRANCH" \
+              --arg event "${RUN_EVENT:-}" \
+              --argjson run_id "$run_id_num" \
+              'any(.workflow_runs[]?;
+                .id > $run_id
+                and .head_branch == $branch
+                and ($event == "" or .event == $event)
+              )' >/dev/null <<<"$runs_json"; then
+              echo "Skipping rerun: a newer workflow run supersedes run ${run_id_num}"
+              exit 0
+            fi
+          }
+
+          check_superseded
+
+          if (( backoff_num > 0 )); then
+            echo "Waiting ${backoff_num}s before rerunning failed jobs for run ${run_id_num}"
+            sleep "$backoff_num"
+            verify_live_run
+            check_superseded
+          fi
+
+          echo "Rerunning failed jobs for run ${run_id_num}: unacquired=${unacquired_count}"
+          gh run rerun "$run_id_num" --failed
