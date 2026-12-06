@@ -104,8 +104,9 @@ jobs:
                 and .run_attempt == $attempt
                 and .run_attempt < 3
                 and .workflow_id == $wf_id
-                and .status == "completed"' >/dev/null <<<"$run_json"; then
-              echo "Skipping rerun: run ${run_id_num} failed live origin, attempt, workflow, or status check"
+                and .status == "completed"
+                and (.conclusion == "failure" or .conclusion == "cancelled")' >/dev/null <<<"$run_json"; then
+              echo "Skipping rerun: run ${run_id_num} failed live origin, attempt, workflow, status, or conclusion check"
               exit 0
             fi
           }
